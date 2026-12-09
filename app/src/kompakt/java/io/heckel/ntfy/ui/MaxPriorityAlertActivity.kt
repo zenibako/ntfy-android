@@ -31,10 +31,7 @@ class MaxPriorityAlertActivity : AppCompatActivity() {
         }
         setContentView(R.layout.activity_max_priority_alert)
         findViewById<Button>(R.id.alert_open).setOnClickListener { open() }
-        findViewById<Button>(R.id.alert_dismiss).setOnClickListener {
-            stopInsistentSound()
-            finish()
-        }
+        findViewById<Button>(R.id.alert_dismiss).setOnClickListener { finish() }
         render()
     }
 
@@ -74,6 +71,8 @@ class MaxPriorityAlertActivity : AppCompatActivity() {
     }
 
     private fun open() {
+        // Quiet straight away, not only once the unlock prompt is done
+        stopInsistentSound()
         val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && keyguard.isKeyguardLocked) {
             keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
@@ -97,7 +96,9 @@ class MaxPriorityAlertActivity : AppCompatActivity() {
         }
     }
 
+    // Every way out (Dismiss, Open, Back) ends here, so none leaves the alarm sound looping
     override fun finish() {
+        stopInsistentSound()
         super.finish()
         // Leave without a transition: on E Ink an animation is several ghosting refreshes.
         @Suppress("DEPRECATION")
