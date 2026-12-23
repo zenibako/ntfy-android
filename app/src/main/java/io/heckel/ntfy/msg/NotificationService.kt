@@ -103,7 +103,7 @@ class NotificationService(val context: Context) {
             .setAutoCancel(true) // Cancel when notification is clicked
         setStyleAndText(builder, subscription, notification) // Preview picture or big text style
         setClickAction(builder, subscription, notification)
-        maybeSetDeleteIntent(builder, insistent, update)
+        maybeSetDeleteIntent(builder, notification.notificationId, insistent, update)
         maybeSetSound(builder, insistent, update)
         maybeSetProgress(builder, notification)
         maybeAddOpenAction(builder, notification)
@@ -170,7 +170,7 @@ class NotificationService(val context: Context) {
             .setFullScreenIntent(pendingIntent, true)
     }
 
-    private fun maybeSetDeleteIntent(builder: NotificationCompat.Builder, insistent: Boolean, update: Boolean) {
+    private fun maybeSetDeleteIntent(builder: NotificationCompat.Builder, notificationId: Int, insistent: Boolean, update: Boolean) {
         if (!insistent) {
             return
         }
@@ -179,7 +179,9 @@ class NotificationService(val context: Context) {
         if (BuildConfig.FULL_SCREEN_MAX_PRIORITY && !update) {
             return
         }
-        val intent = Intent(context, DeleteBroadcastReceiver::class.java)
+        val intent = Intent(context, DeleteBroadcastReceiver::class.java).apply {
+            putExtra(DELETE_EXTRA_NOTIFICATION_ID, notificationId)
+        }
         val pendingIntent = PendingIntent.getBroadcast(context, Random().nextInt(), intent, PendingIntent.FLAG_IMMUTABLE)
         builder.setDeleteIntent(pendingIntent)
     }
@@ -411,13 +413,10 @@ class NotificationService(val context: Context) {
      */
     class DeleteBroadcastReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            try {
-                Log.d(TAG, "Media player: Stopping insistent ring (on delete)")
-                val mediaPlayer = Repository.getInstance(context).mediaPlayer
-                mediaPlayer.stop()
-            } catch (_: Exception) {
-                // Ignore errors
-            }
+            // Swiping away an older notification must not silence the one that is ringing now
+            val notificationId = intent.getIntExtra(DELETE_EXTRA_NOTIFICATION_ID, 0)
+            Log.d(TAG, "Media player: Notification $notificationId deleted, stopping its insistent ring, if any")
+            NotificationService(context).maybeStopInsistentSound(notificationId)
         }
     }
 
@@ -633,5 +632,7 @@ class NotificationService(val context: Context) {
         private const val VIEW_ACTION_EXTRA_NOTIFICATION_ID = "notificationId"
         private const val VIEW_ACTION_EXTRA_SUBSCRIPTION_ID = "subscriptionId"
         private const val VIEW_ACTION_EXTRA_SEQUENCE_ID = "sequenceId"
+
+        private const val DELETE_EXTRA_NOTIFICATION_ID = "notificationId"
     }
 }
