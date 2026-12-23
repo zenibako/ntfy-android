@@ -47,7 +47,7 @@ class NotificationService(val context: Context) {
         if (notification.notificationId != 0) {
             Log.d(TAG, "Cancelling notification ${notification.id}: ${decodeMessage(notification)}")
             notificationManager.cancel(notification.notificationId)
-            maybeStopInsistentSound()
+            maybeStopInsistentSound(notification.notificationId)
         }
     }
 
@@ -55,7 +55,7 @@ class NotificationService(val context: Context) {
         if (notificationId != 0) {
             Log.d(TAG, "Cancelling notification $notificationId")
             notificationManager.cancel(notificationId)
-            maybeStopInsistentSound()
+            maybeStopInsistentSound(notificationId)
         }
     }
 
@@ -115,7 +115,7 @@ class NotificationService(val context: Context) {
 
         maybeCreateNotificationGroup(groupId, subscriptionGroupName(subscription))
         maybeCreateNotificationChannel(groupId, notification.priority)
-        maybePlayInsistentSound(groupId, insistent)
+        maybePlayInsistentSound(groupId, notification.notificationId, insistent)
 
         notificationManager.notify(notification.notificationId, builder.build())
     }
@@ -491,7 +491,7 @@ class NotificationService(val context: Context) {
         }
     }
 
-    private fun maybePlayInsistentSound(groupId: String, insistent: Boolean) {
+    private fun maybePlayInsistentSound(groupId: String, notificationId: Int, insistent: Boolean) {
         if (!insistent) {
             return
         }
@@ -501,6 +501,7 @@ class NotificationService(val context: Context) {
             if (audioManager.getStreamVolume(AudioManager.STREAM_ALARM) != 0) {
                 Log.d(TAG, "Media player: Playing insistent alarm on alarm channel")
                 mediaPlayer.reset()
+                repository.insistentNotificationId = notificationId
                 mediaPlayer.setDataSource(context, getInsistentSound(groupId))
                 mediaPlayer.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
                 mediaPlayer.isLooping = true
@@ -514,7 +515,14 @@ class NotificationService(val context: Context) {
         }
     }
 
-    private fun maybeStopInsistentSound() {
+    /**
+     * Stops the insistent sound, but only if it belongs to the given notification. Cancelling another
+     * notification (e.g. one cleared on another device) must not silence an alarm that is still ringing.
+     */
+    private fun maybeStopInsistentSound(notificationId: Int) {
+        if (repository.insistentNotificationId != notificationId) {
+            return
+        }
         try {
             repository.mediaPlayer.stop()
         } catch (_: Exception) {
