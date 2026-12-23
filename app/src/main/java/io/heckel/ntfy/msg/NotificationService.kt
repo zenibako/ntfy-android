@@ -103,7 +103,7 @@ class NotificationService(val context: Context) {
             .setAutoCancel(true) // Cancel when notification is clicked
         setStyleAndText(builder, subscription, notification) // Preview picture or big text style
         setClickAction(builder, subscription, notification)
-        maybeSetDeleteIntent(builder, insistent)
+        maybeSetDeleteIntent(builder, insistent, update)
         maybeSetSound(builder, insistent, update)
         maybeSetProgress(builder, notification)
         maybeAddOpenAction(builder, notification)
@@ -170,8 +170,13 @@ class NotificationService(val context: Context) {
             .setFullScreenIntent(pendingIntent, true)
     }
 
-    private fun maybeSetDeleteIntent(builder: NotificationCompat.Builder, insistent: Boolean) {
+    private fun maybeSetDeleteIntent(builder: NotificationCompat.Builder, insistent: Boolean, update: Boolean) {
         if (!insistent) {
+            return
+        }
+        // The Kompakt's launcher moves notifications to its own inbox, which removes them at once and
+        // would silence the alarm right after it starts. The full-screen alert stops the sound instead.
+        if (BuildConfig.FULL_SCREEN_MAX_PRIORITY && !update) {
             return
         }
         val intent = Intent(context, DeleteBroadcastReceiver::class.java)
