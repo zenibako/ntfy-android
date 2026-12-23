@@ -505,13 +505,15 @@ class NotificationService(val context: Context) {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (audioManager.getStreamVolume(AudioManager.STREAM_ALARM) != 0) {
                 Log.d(TAG, "Media player: Playing insistent alarm on alarm channel")
-                mediaPlayer.reset()
-                repository.insistentNotificationId = notificationId
-                mediaPlayer.setDataSource(context, getInsistentSound(groupId))
-                mediaPlayer.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
-                mediaPlayer.isLooping = true
-                mediaPlayer.prepare()
-                mediaPlayer.start()
+                synchronized(mediaPlayer) { // Not between another notification's check and stop, see below
+                    mediaPlayer.reset()
+                    repository.insistentNotificationId = notificationId
+                    mediaPlayer.setDataSource(context, getInsistentSound(groupId))
+                    mediaPlayer.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+                    mediaPlayer.isLooping = true
+                    mediaPlayer.prepare()
+                    mediaPlayer.start()
+                }
             } else {
                 Log.d(TAG, "Media player: Alarm volume is 0; not playing insistent alarm")
             }
@@ -525,13 +527,15 @@ class NotificationService(val context: Context) {
      * notification (e.g. one cleared on another device) must not silence an alarm that is still ringing.
      */
     private fun maybeStopInsistentSound(notificationId: Int) {
-        if (repository.insistentNotificationId != notificationId) {
-            return
-        }
-        try {
-            repository.mediaPlayer.stop()
-        } catch (_: Exception) {
-            // Ignore errors
+        synchronized(repository.mediaPlayer) {
+            if (repository.insistentNotificationId != notificationId) {
+                return
+            }
+            try {
+                repository.mediaPlayer.stop()
+            } catch (_: Exception) {
+                // Ignore errors
+            }
         }
     }
 
