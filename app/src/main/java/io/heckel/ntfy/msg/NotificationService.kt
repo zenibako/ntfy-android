@@ -47,6 +47,7 @@ class NotificationService(val context: Context) {
         if (notification.notificationId != 0) {
             Log.d(TAG, "Cancelling notification ${notification.id}: ${decodeMessage(notification)}")
             notificationManager.cancel(notification.notificationId)
+            maybeStopInsistentSound(notification.notificationId)
         }
     }
 
@@ -54,6 +55,7 @@ class NotificationService(val context: Context) {
         if (notificationId != 0) {
             Log.d(TAG, "Cancelling notification $notificationId")
             notificationManager.cancel(notificationId)
+            maybeStopInsistentSound(notificationId)
         }
     }
 
@@ -86,8 +88,11 @@ class NotificationService(val context: Context) {
         val title = formatTitle(appBaseUrl, subscription, notification)
         val groupId = if (subscription.dedicatedChannels) subscriptionGroupId(subscription) else DEFAULT_GROUP
         val channelId = toChannelId(groupId, notification.priority)
-        val insistent = notification.priority == PRIORITY_MAX &&
-                (repository.getInsistentMaxPriorityEnabled() || subscription.insistent == Repository.INSISTENT_MAX_PRIORITY_ENABLED)
+        val insistent = notification.priority == PRIORITY_MAX && when (subscription.insistent) {
+            Repository.INSISTENT_MAX_PRIORITY_USE_GLOBAL -> repository.getInsistentMaxPriorityEnabled()
+            Repository.INSISTENT_MAX_PRIORITY_ENABLED -> true
+            else -> false
+        }
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(Colors.notificationIcon(context))
@@ -98,7 +103,7 @@ class NotificationService(val context: Context) {
             .setAutoCancel(true) // Cancel when notification is clicked
         setStyleAndText(builder, subscription, notification) // Preview picture or big text style
         setClickAction(builder, subscription, notification)
-        maybeSetDeleteIntent(builder, insistent)
+        maybeSetDeleteIntent(builder, notification.notificationId, insistent, update)
         maybeSetSound(builder, insistent, update)
         maybeSetProgress(builder, notification)
         maybeAddOpenAction(builder, notification)
@@ -110,7 +115,7 @@ class NotificationService(val context: Context) {
 
         maybeCreateNotificationGroup(groupId, subscriptionGroupName(subscription))
         maybeCreateNotificationChannel(groupId, notification.priority)
-        maybePlayInsistentSound(groupId, insistent)
+        maybePlayInsistentSound(groupId, notification.notificationId, insistent)
 
         notificationManager.notify(notification.notificationId, builder.build())
     }
@@ -165,11 +170,18 @@ class NotificationService(val context: Context) {
             .setFullScreenIntent(pendingIntent, true)
     }
 
-    private fun maybeSetDeleteIntent(builder: NotificationCompat.Builder, insistent: Boolean) {
+    private fun maybeSetDeleteIntent(builder: NotificationCompat.Builder, notificationId: Int, insistent: Boolean, update: Boolean) {
         if (!insistent) {
             return
         }
-        val intent = Intent(context, DeleteBroadcastReceiver::class.java)
+        // The Kompakt's launcher moves notifications to its own inbox, which removes them at once and
+        // would silence the alarm right after it starts. The full-screen alert stops the sound instead.
+        if (BuildConfig.FULL_SCREEN_MAX_PRIORITY && !update) {
+            return
+        }
+        val intent = Intent(context, DeleteBroadcastReceiver::class.java).apply {
+            putExtra(DELETE_EXTRA_NOTIFICATION_ID, notificationId)
+        }
         val pendingIntent = PendingIntent.getBroadcast(context, Random().nextInt(), intent, PendingIntent.FLAG_IMMUTABLE)
         builder.setDeleteIntent(pendingIntent)
     }
@@ -401,9 +413,10 @@ class NotificationService(val context: Context) {
      */
     class DeleteBroadcastReceiver : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            Log.d(TAG, "Media player: Stopping insistent ring")
-            val mediaPlayer = Repository.getInstance(context).mediaPlayer
-            mediaPlayer.stop()
+            // Swiping away an older notification must not silence the one that is ringing now
+            val notificationId = intent.getIntExtra(DELETE_EXTRA_NOTIFICATION_ID, 0)
+            Log.d(TAG, "Media player: Notification $notificationId deleted, stopping its insistent ring, if any")
+            NotificationService(context).maybeStopInsistentSound(notificationId)
         }
     }
 
@@ -482,7 +495,7 @@ class NotificationService(val context: Context) {
         }
     }
 
-    private fun maybePlayInsistentSound(groupId: String, insistent: Boolean) {
+    private fun maybePlayInsistentSound(groupId: String, notificationId: Int, insistent: Boolean) {
         if (!insistent) {
             return
         }
@@ -491,17 +504,37 @@ class NotificationService(val context: Context) {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             if (audioManager.getStreamVolume(AudioManager.STREAM_ALARM) != 0) {
                 Log.d(TAG, "Media player: Playing insistent alarm on alarm channel")
-                mediaPlayer.reset()
-                mediaPlayer.setDataSource(context, getInsistentSound(groupId))
-                mediaPlayer.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
-                mediaPlayer.isLooping = true
-                mediaPlayer.prepare()
-                mediaPlayer.start()
+                synchronized(mediaPlayer) { // Not between another notification's check and stop, see below
+                    mediaPlayer.reset()
+                    repository.insistentNotificationId = notificationId
+                    mediaPlayer.setDataSource(context, getInsistentSound(groupId))
+                    mediaPlayer.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build())
+                    mediaPlayer.isLooping = true
+                    mediaPlayer.prepare()
+                    mediaPlayer.start()
+                }
             } else {
                 Log.d(TAG, "Media player: Alarm volume is 0; not playing insistent alarm")
             }
         } catch (e: Exception) {
             Log.w(TAG, "Media player: Failed to play insistent alarm", e)
+        }
+    }
+
+    /**
+     * Stops the insistent sound, but only if it belongs to the given notification. Cancelling another
+     * notification (e.g. one cleared on another device) must not silence an alarm that is still ringing.
+     */
+    private fun maybeStopInsistentSound(notificationId: Int) {
+        synchronized(repository.mediaPlayer) {
+            if (repository.insistentNotificationId != notificationId) {
+                return
+            }
+            try {
+                repository.mediaPlayer.stop()
+            } catch (_: Exception) {
+                // Ignore errors
+            }
         }
     }
 
@@ -599,5 +632,7 @@ class NotificationService(val context: Context) {
         private const val VIEW_ACTION_EXTRA_NOTIFICATION_ID = "notificationId"
         private const val VIEW_ACTION_EXTRA_SUBSCRIPTION_ID = "subscriptionId"
         private const val VIEW_ACTION_EXTRA_SEQUENCE_ID = "sequenceId"
+
+        private const val DELETE_EXTRA_NOTIFICATION_ID = "notificationId"
     }
 }

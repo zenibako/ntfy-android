@@ -35,6 +35,9 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     val detailViewSubscriptionId = AtomicLong(0L) // Omg, what a hack ...
     val mediaPlayer = MediaPlayer()
 
+    // Notification whose insistent sound was last played on the mediaPlayer (0 = none)
+    @Volatile var insistentNotificationId = 0
+
     init {
         Log.d(TAG, "Created $this")
     }
