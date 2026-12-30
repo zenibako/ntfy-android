@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.media.MediaPlayer
 import android.os.Build
+import androidx.annotation.VisibleForTesting
 import androidx.annotation.WorkerThread
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.edit
@@ -15,11 +16,13 @@ import androidx.lifecycle.map
 import io.heckel.ntfy.BuildConfig
 import io.heckel.ntfy.msg.ApiService
 import io.heckel.ntfy.util.Log
+import io.heckel.ntfy.util.normalizeBaseUrl
 import io.heckel.ntfy.util.validUrl
+import kotlinx.coroutines.flow.Flow
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class Repository(private val sharedPrefs: SharedPreferences, database: Database) {
+class Repository(private val sharedPrefs: SharedPreferences, private val database: Database) {
     private val subscriptionDao = database.subscriptionDao()
     private val notificationDao = database.notificationDao()
     private val userDao = database.userDao()
@@ -37,6 +40,9 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
     // Notification whose insistent sound was last played on the mediaPlayer (0 = none)
     @Volatile var insistentNotificationId = 0
+
+    // Called after a change to what the device registration contains (subscriptions, users), see DeviceRegistrar
+    @Volatile var deviceStateListener: (() -> Unit)? = null
 
     init {
         Log.d(TAG, "Created $this")
@@ -88,6 +94,7 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     @WorkerThread
     suspend fun addSubscription(subscription: Subscription) {
         subscriptionDao.add(subscription)
+        deviceStateListener?.invoke()
     }
 
     @Suppress("RedundantSuspendModifier")
@@ -106,6 +113,7 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
         notificationDao.removeAll(subscription.id)
         subscriptionDao.remove(subscription.id)
         updateConnectionDetails(subscription.baseUrl, ConnectionState.NOT_APPLICABLE)
+        deviceStateListener?.invoke()
     }
 
     suspend fun getNotifications(): List<Notification> {
@@ -129,7 +137,12 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     }
 
     fun getNotificationsFilteredLiveData(subscriptionId: Long, query: String): LiveData<List<Notification>> {
-        return notificationDao.listFlowFiltered(subscriptionId, query).asLiveData()
+        return getNotificationsFilteredFlow(subscriptionId, query).asLiveData()
+    }
+
+    @VisibleForTesting
+    fun getNotificationsFilteredFlow(subscriptionId: Long, query: String): Flow<List<Notification>> {
+        return notificationDao.listFlowFiltered(subscriptionId, escapeLike(query))
     }
 
     fun getNotification(notificationId: String): Notification? {
@@ -138,18 +151,19 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
     @Suppress("RedundantSuspendModifier")
     @WorkerThread
-    suspend fun addNotification(notification: Notification): Boolean {
+    suspend fun addNotification(notification: Notification): Boolean = database.runInTransaction<Boolean> {
         val maybeExistingNotification = notificationDao.get(notification.id)
         if (maybeExistingNotification != null || notification.event != ApiService.EVENT_MESSAGE) {
-            return false
+            return@runInTransaction false
         }
         // Mark old notifications with the same sequence ID as deleted (this is an update to an existing sequence)
         if (notification.sequenceId.isNotEmpty()) {
             notificationDao.markAsDeletedBySequenceId(notification.subscriptionId, notification.sequenceId)
         }
-        subscriptionDao.updateLastNotificationId(notification.subscriptionId, notification.id)
+        // Does not move lastNotificationId: only polls and stream reads do (see updateLastNotificationId),
+        // since a push for message B must not skip a dropped message A on the next poll
         notificationDao.add(notification)
-        return true
+        true
     }
 
     fun updateNotification(notification: Notification) {
@@ -211,10 +225,12 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
     suspend fun addUser(user: User) {
         userDao.insert(user)
+        deviceStateListener?.invoke()
     }
 
     suspend fun updateUser(user: User) {
         userDao.update(user)
+        deviceStateListener?.invoke()
     }
 
     suspend fun getUser(baseUrl: String): User? {
@@ -223,6 +239,7 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
     suspend fun deleteUser(baseUrl: String) {
         userDao.delete(baseUrl)
+        deviceStateListener?.invoke()
     }
 
     // Trusted certificates
@@ -370,6 +387,16 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
         return sharedPrefs.getString(SHARED_PREFS_CONNECTION_PROTOCOL, null) ?: CONNECTION_PROTOCOL_JSONHTTP
     }
 
+    fun getFirebaseDelivery(): String {
+        return sharedPrefs.getString(SHARED_PREFS_FIREBASE_DELIVERY, null) ?: FIREBASE_DELIVERY_AUTO
+    }
+
+    fun setFirebaseDelivery(delivery: String) {
+        sharedPrefs.edit {
+            putString(SHARED_PREFS_FIREBASE_DELIVERY, delivery)
+        }
+    }
+
     fun getBroadcastEnabled(): Boolean {
         return sharedPrefs.getBoolean(SHARED_PREFS_BROADCAST_ENABLED, true) // Enabled by default
     }
@@ -472,12 +499,14 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     }
 
     fun getDefaultBaseUrl(): String? {
-        return sharedPrefs.getString(SHARED_PREFS_DEFAULT_BASE_URL, null) ?:
-            sharedPrefs.getString(SHARED_PREFS_UNIFIED_PUSH_BASE_URL, null) // Fall back to UP URL, removed when default is set!
+        return (sharedPrefs.getString(SHARED_PREFS_DEFAULT_BASE_URL, null) ?:
+            sharedPrefs.getString(SHARED_PREFS_UNIFIED_PUSH_BASE_URL, null)) // Fall back to UP URL, removed when default is set!
+            ?.let { normalizeBaseUrl(it) }
     }
 
     fun setDefaultBaseUrl(baseUrl: String) {
-        if (baseUrl == "") {
+        val normalizedBaseUrl = normalizeBaseUrl(baseUrl)
+        if (normalizedBaseUrl == "") {
             sharedPrefs.edit {
                 remove(SHARED_PREFS_UNIFIED_PUSH_BASE_URL) // Remove legacy key
                     .remove(SHARED_PREFS_DEFAULT_BASE_URL)
@@ -485,7 +514,7 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
         } else {
             sharedPrefs.edit {
                 remove(SHARED_PREFS_UNIFIED_PUSH_BASE_URL) // Remove legacy key
-                    .putString(SHARED_PREFS_DEFAULT_BASE_URL, baseUrl)
+                    .putString(SHARED_PREFS_DEFAULT_BASE_URL, normalizedBaseUrl)
             }
         }
     }
@@ -648,6 +677,17 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
     }
 
     companion object {
+        /**
+         * Escapes the LIKE wildcards % and _, and the escape character itself, so that a search
+         * query matches them literally. The search query in [NotificationDao] uses ESCAPE '\'.
+         */
+        fun escapeLike(query: String): String {
+            return query
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+        }
+
         const val SHARED_PREFS_ID = "MainPreferences"
         const val SHARED_PREFS_POLL_WORKER_VERSION = "PollWorkerVersion"
         const val SHARED_PREFS_DELETE_WORKER_VERSION = "DeleteWorkerVersion"
@@ -660,6 +700,7 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
         const val SHARED_PREFS_DARK_MODE = "DarkMode"
         const val SHARED_PREFS_DYNAMIC_COLORS = "DynamicColors"
         const val SHARED_PREFS_BROADCAST_ENABLED = "BroadcastEnabled"
+        const val SHARED_PREFS_FIREBASE_DELIVERY = "FirebaseDelivery" // Play flavor only
         const val SHARED_PREFS_UNIFIEDPUSH_ENABLED = "UnifiedPushEnabled"
         const val SHARED_PREFS_INSISTENT_MAX_PRIORITY_ENABLED = "InsistentMaxPriority"
         const val SHARED_PREFS_RECORD_LOGS_ENABLED = "RecordLogs"
@@ -712,6 +753,9 @@ class Repository(private val sharedPrefs: SharedPreferences, database: Database)
 
         const val CONNECTION_PROTOCOL_JSONHTTP = "jsonhttp"
         const val CONNECTION_PROTOCOL_WS = "ws"
+        const val FIREBASE_DELIVERY_AUTO = "auto" // Follow the server; "topic" and "device" match the registration API
+        const val FIREBASE_DELIVERY_TOPIC = "topic"
+        const val FIREBASE_DELIVERY_DEVICE = "device"
 
         const val BATTERY_OPTIMIZATIONS_REMIND_TIME_ALWAYS = 1L
         const val BATTERY_OPTIMIZATIONS_REMIND_TIME_NEVER = Long.MAX_VALUE
